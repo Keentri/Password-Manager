@@ -1,0 +1,10 @@
+{
+  "name": "KEEN Password Vault",
+  "install": "npm ci",
+  "terminals": [
+    {
+      "name": "keen-app",
+      "command": "npm run app"
+    }
+  ]
+}

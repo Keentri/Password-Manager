@@ -1,32 +1,16 @@
 import './styles.css';
-import {
-  createVaultEnvelope,
-  decryptJson,
-  deriveKey,
-  encryptJson,
-  parseSalt,
-  randomBytes,
-} from './crypto.js';
+import { desktopCall, isDesktop } from './api.js';
 import { generatePassword, scorePassword } from './generator.js';
 import { icons } from './icons.js';
-import {
-  clearVaultEnvelope,
-  exportVaultBlob,
-  getSettings,
-  getThemePreference,
-  hasVault,
-  importVaultText,
-  loadVaultEnvelope,
-  saveSettings,
-  saveVaultEnvelope,
-  setThemePreference,
-} from './storage.js';
 
 const app = document.getElementById('app');
 
 const state = {
   theme: 'dark',
-  key: null,
+  screen: 'boot',
+  accounts: [],
+  dataPath: '',
+  account: null,
   vault: null,
   selectedId: null,
   query: '',
@@ -34,10 +18,13 @@ const state = {
   toastTimer: null,
   lockTimer: null,
   clipboardTimer: null,
-  settings: getSettings(),
+  settings: { autoLockMinutes: 5, clipboardClearSeconds: 20 },
   showPassword: false,
   authError: '',
   busy: false,
+  mfaSetup: null,
+  backupCodes: null,
+  pendingUsername: '',
 };
 
 function uid() {
@@ -48,27 +35,29 @@ function now() {
   return new Date().toISOString();
 }
 
-function emptyVault() {
-  return {
-    entries: [],
-    updatedAt: now(),
-  };
-}
-
 function applyTheme(theme) {
   state.theme = theme;
   document.documentElement.setAttribute('data-theme', theme);
-  setThemePreference(theme);
+  localStorage.setItem('keen.theme', theme);
+  if (isDesktop()) {
+    desktopCall('setPrefs', { theme }).catch(() => {});
+  }
 }
 
-function initTheme() {
-  const saved = getThemePreference();
-  if (saved === 'light' || saved === 'dark') {
-    applyTheme(saved);
-    return;
+async function initTheme() {
+  let theme = localStorage.getItem('keen.theme');
+  if (isDesktop()) {
+    try {
+      const prefs = await desktopCall('getPrefs');
+      if (prefs?.theme === 'light' || prefs?.theme === 'dark') theme = prefs.theme;
+    } catch {
+      /* ignore */
+    }
   }
-  const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-  applyTheme(prefersDark ? 'dark' : 'light');
+  if (theme !== 'light' && theme !== 'dark') {
+    theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  applyTheme(theme);
 }
 
 function showToast(message) {
@@ -86,31 +75,44 @@ function showToast(message) {
 
 function resetLockTimer() {
   clearTimeout(state.lockTimer);
-  if (!state.key) return;
+  if (!state.vault) return;
   const minutes = Number(state.settings.autoLockMinutes) || 0;
   if (minutes <= 0) return;
   state.lockTimer = setTimeout(() => {
-    lockVault('Vault locked after inactivity.');
+    lockSession('Vault locked after inactivity.');
   }, minutes * 60 * 1000);
 }
 
-function lockVault(message) {
-  state.key = null;
+async function lockSession(message) {
+  try {
+    if (isDesktop()) await desktopCall('lock');
+  } catch {
+    /* ignore */
+  }
+  state.account = null;
   state.vault = null;
   state.selectedId = null;
   state.showPassword = false;
+  state.mfaSetup = null;
+  state.backupCodes = null;
+  state.screen = 'welcome';
   clearTimeout(state.lockTimer);
+  await refreshStatus();
   render();
   if (message) showToast(message);
 }
 
+async function refreshStatus() {
+  const status = await desktopCall('status');
+  state.accounts = status.accounts || [];
+  state.dataPath = status.dataPath || '';
+  return status;
+}
+
 async function persistVault() {
-  if (!state.key || !state.vault) return;
-  state.vault.updatedAt = now();
-  const encrypted = await encryptJson(state.key, state.vault);
-  const salt = parseSalt(loadVaultEnvelope());
-  const envelope = createVaultEnvelope(salt, encrypted);
-  saveVaultEnvelope(envelope);
+  if (!state.vault) return;
+  const result = await desktopCall('saveVault', state.vault);
+  state.vault.updatedAt = result.updatedAt || now();
 }
 
 function filteredEntries() {
@@ -151,7 +153,7 @@ async function copyText(text, label = 'Copied') {
         const current = await navigator.clipboard.readText();
         if (current === text) await navigator.clipboard.writeText('');
       } catch {
-        /* clipboard read may be blocked; ignore */
+        /* ignore */
       }
     }, seconds * 1000);
   }
@@ -190,72 +192,247 @@ function strengthMarkup(password) {
   `;
 }
 
-function renderAuth() {
-  const exists = hasVault();
+function brandBlock(copy) {
+  return `
+    <div class="rise">
+      <div class="brand-mark">
+        <div class="glyph">${icons.lock}</div>
+      </div>
+      <h1 class="brand-word">KEEN<span>.</span></h1>
+      <p class="auth-copy">${copy}</p>
+    </div>
+  `;
+}
+
+function renderDesktopRequired() {
   app.innerHTML = `
     ${atmosphere()}
     ${themeButton()}
     <main class="auth-screen">
       <div class="auth-shell">
-        <div class="rise">
-          <div class="brand-mark">
-            <div class="glyph">${icons.lock}</div>
+        ${brandBlock('KEEN is a local desktop app with accounts and MFA. Launch it from your machine — not the browser.')}
+        <section class="auth-panel rise rise-delay-1">
+          <h2>Install & run locally</h2>
+          <p>Use the desktop shell so accounts, TOTP MFA, and vault files live in your user data directory.</p>
+          <pre class="code-block">npm install
+npm run app</pre>
+          <p class="hint">Or build an installer with <span class="mono">npm run dist</span>.</p>
+        </section>
+      </div>
+    </main>
+  `;
+  bindGlobalActions();
+}
+
+function renderWelcome() {
+  const list = state.accounts
+    .map(
+      (account) => `
+      <button class="account-chip" type="button" data-action="login-as" data-username="${escapeAttr(account.username)}">
+        <span class="account-chip-name">${escapeHtml(account.username)}</span>
+        <span class="account-chip-meta">MFA on</span>
+      </button>
+    `,
+    )
+    .join('');
+
+  app.innerHTML = `
+    ${atmosphere()}
+    ${themeButton()}
+    <main class="auth-screen">
+      <div class="auth-shell">
+        ${brandBlock('Local accounts. Encrypted vaults. Authenticator MFA. Installed on your machine — nothing leaves this device.')}
+        <section class="auth-panel rise rise-delay-1">
+          <h2>${state.accounts.length ? 'Welcome back' : 'Create your first account'}</h2>
+          <p>${state.accounts.length
+            ? 'Sign in to an existing local account, or create another one on this device.'
+            : 'Set up a username, password, and authenticator app. Your vault is encrypted on disk.'}</p>
+          ${state.accounts.length ? `<div class="account-list">${list}</div>` : ''}
+          <div class="auth-actions">
+            <button class="btn btn-primary" type="button" data-action="go-login">${icons.lock}<span>Sign in</span></button>
+            <button class="btn btn-ghost" type="button" data-action="go-register">${icons.plus}<span>Create account</span></button>
           </div>
-          <h1 class="brand-word">KEEN<span>.</span></h1>
-          <p class="auth-copy">A local-only encrypted vault. Your secrets stay on this device — no server, no sync, no extensions.</p>
-        </div>
+          ${state.dataPath ? `<p class="hint">Data folder: <span class="mono">${escapeHtml(state.dataPath)}</span></p>` : ''}
+        </section>
+      </div>
+    </main>
+  `;
+  bindGlobalActions();
+}
+
+function renderRegister() {
+  app.innerHTML = `
+    ${atmosphere()}
+    ${themeButton()}
+    <main class="auth-screen">
+      <div class="auth-shell">
+        ${brandBlock('Create a local account. Next you will enroll an authenticator for MFA.')}
         <section class="auth-panel rise rise-delay-1 ${state.busy ? 'unlocking' : ''}">
-          <div>
-            <h2>${exists ? 'Unlock vault' : 'Create your vault'}</h2>
-            <p>${exists
-              ? 'Enter your master password to decrypt locally.'
-              : 'Choose a strong master password. It never leaves this browser.'}</p>
-          </div>
-          <form id="auth-form" autocomplete="off">
+          <h2>Create account</h2>
+          <form id="register-form" autocomplete="off">
             <div class="field">
-              <label for="master">${exists ? 'Master password' : 'Create master password'}</label>
+              <label for="username">Username</label>
+              <input id="username" name="username" type="text" required minlength="3" maxlength="32" pattern="[A-Za-z0-9._-]+" placeholder="e.g. pasha" />
+            </div>
+            <div class="field">
+              <label for="password">Password</label>
               <div class="field-row">
-                <input class="mono" id="master" name="master" type="password" required minlength="8" autocomplete="${exists ? 'current-password' : 'new-password'}" />
-                <button class="btn-icon" type="button" data-action="toggle-auth-visibility" aria-label="Toggle password visibility">${icons.eye}</button>
+                <input class="mono" id="password" name="password" type="password" required minlength="8" autocomplete="new-password" />
+                <button class="btn-icon" type="button" data-action="toggle-field" data-target="password" aria-label="Toggle password">${icons.eye}</button>
               </div>
             </div>
-            ${exists ? '' : `
-              <div class="field">
-                <label for="confirm">Confirm master password</label>
-                <input class="mono" id="confirm" name="confirm" type="password" required minlength="8" autocomplete="new-password" />
-              </div>
-              <div id="auth-strength">${strengthMarkup('')}</div>
-            `}
-            ${state.authError ? `<p class="error">${state.authError}</p>` : ''}
-            <button class="btn btn-primary" type="submit" ${state.busy ? 'disabled' : ''}>
-              ${icons.lock}
-              <span>${exists ? (state.busy ? 'Decrypting…' : 'Unlock') : (state.busy ? 'Creating…' : 'Create vault')}</span>
-            </button>
+            <div class="field">
+              <label for="confirm">Confirm password</label>
+              <input class="mono" id="confirm" name="confirm" type="password" required minlength="8" autocomplete="new-password" />
+            </div>
+            <div id="auth-strength">${strengthMarkup('')}</div>
+            ${state.authError ? `<p class="error">${escapeHtml(state.authError)}</p>` : ''}
+            <div class="auth-actions">
+              <button class="btn btn-primary" type="submit" ${state.busy ? 'disabled' : ''}>${state.busy ? 'Working…' : 'Continue to MFA'}</button>
+              <button class="btn btn-ghost" type="button" data-action="go-welcome">Back</button>
+            </div>
           </form>
-          <div class="field">
-            <label>Backup</label>
-            <div class="field-row">
-              <button class="btn btn-ghost" type="button" data-action="import-vault">${icons.upload}<span>Import vault</span></button>
-              ${exists ? `<button class="btn btn-ghost" type="button" data-action="export-locked">${icons.download}<span>Export</span></button>` : ''}
+        </section>
+      </div>
+    </main>
+  `;
+
+  const password = document.getElementById('password');
+  password.addEventListener('input', () => {
+    document.getElementById('auth-strength').innerHTML = strengthMarkup(password.value);
+  });
+  bindGlobalActions();
+}
+
+function renderMfaSetup() {
+  const setup = state.mfaSetup;
+  app.innerHTML = `
+    ${atmosphere()}
+    ${themeButton()}
+    <main class="auth-screen">
+      <div class="auth-shell wide">
+        ${brandBlock('Scan with Google Authenticator, 1Password, Authy, or any TOTP app.')}
+        <section class="auth-panel rise rise-delay-1 ${state.busy ? 'unlocking' : ''}">
+          <h2>Set up MFA</h2>
+          <div class="mfa-grid">
+            <div class="qr-wrap">
+              <img src="${setup.qrDataUrl}" alt="MFA QR code" width="220" height="220" />
             </div>
-            <p class="hint">Import replaces the vault stored in this browser. Files stay encrypted.</p>
+            <div class="mfa-copy">
+              <p>Account <strong>${escapeHtml(setup.username)}</strong> requires authenticator MFA.</p>
+              <div class="field">
+                <label>Manual key</label>
+                <div class="field-row">
+                  <input class="mono" id="mfa-secret" type="text" readonly value="${escapeAttr(formatSecret(setup.secret))}" data-secret="${escapeAttr(setup.secret)}" />
+                  <button class="btn-icon" type="button" data-action="copy-secret" aria-label="Copy secret">${icons.copy}</button>
+                </div>
+                <p class="hint">Letters A–Z and digits 2–7 only. Codes refresh every 30 seconds.</p>
+              </div>
+              <form id="mfa-setup-form" autocomplete="off">
+                <div class="field">
+                  <label for="mfa-code">Enter 6-digit code</label>
+                  <input class="mono" id="mfa-code" name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required placeholder="123456" />
+                </div>
+                ${state.authError ? `<p class="error">${escapeHtml(state.authError)}</p>` : ''}
+                <div class="auth-actions">
+                  <button class="btn btn-primary" type="submit" ${state.busy ? 'disabled' : ''}>Verify & create</button>
+                  <button class="btn btn-ghost" type="button" data-action="cancel-register">Cancel</button>
+                </div>
+              </form>
+            </div>
           </div>
         </section>
       </div>
     </main>
-    <input id="import-file" type="file" accept="application/json,.json" class="sr-only" />
   `;
+  document.getElementById('mfa-setup-form').addEventListener('submit', onMfaSetupSubmit);
+  bindGlobalActions();
+}
 
-  const form = document.getElementById('auth-form');
-  form.addEventListener('submit', onAuthSubmit);
+function renderBackupCodes() {
+  const codes = state.backupCodes || [];
+  app.innerHTML = `
+    ${atmosphere()}
+    ${themeButton()}
+    <main class="auth-screen">
+      <div class="auth-shell">
+        ${brandBlock('Save these backup codes. Each one works once if you lose your authenticator.')}
+        <section class="auth-panel rise rise-delay-1">
+          <h2>Backup codes</h2>
+          <div class="backup-grid">
+            ${codes.map((code) => `<code>${escapeHtml(code)}</code>`).join('')}
+          </div>
+          <div class="auth-actions">
+            <button class="btn btn-ghost" type="button" data-action="copy-backup-codes">${icons.copy}<span>Copy codes</span></button>
+            <button class="btn btn-primary" type="button" data-action="finish-backup">I've saved them</button>
+          </div>
+        </section>
+      </div>
+    </main>
+  `;
+  bindGlobalActions();
+}
 
-  const master = document.getElementById('master');
-  if (!exists) {
-    master.addEventListener('input', () => {
-      document.getElementById('auth-strength').innerHTML = strengthMarkup(master.value);
-    });
-  }
+function renderLogin() {
+  app.innerHTML = `
+    ${atmosphere()}
+    ${themeButton()}
+    <main class="auth-screen">
+      <div class="auth-shell">
+        ${brandBlock('Sign in with your local KEEN account, then confirm with MFA.')}
+        <section class="auth-panel rise rise-delay-1 ${state.busy ? 'unlocking' : ''}">
+          <h2>Sign in</h2>
+          <form id="login-form" autocomplete="off">
+            <div class="field">
+              <label for="username">Username</label>
+              <input id="username" name="username" type="text" required value="${escapeAttr(state.pendingUsername)}" />
+            </div>
+            <div class="field">
+              <label for="password">Password</label>
+              <div class="field-row">
+                <input class="mono" id="password" name="password" type="password" required autocomplete="current-password" />
+                <button class="btn-icon" type="button" data-action="toggle-field" data-target="password" aria-label="Toggle password">${icons.eye}</button>
+              </div>
+            </div>
+            ${state.authError ? `<p class="error">${escapeHtml(state.authError)}</p>` : ''}
+            <div class="auth-actions">
+              <button class="btn btn-primary" type="submit" ${state.busy ? 'disabled' : ''}>${state.busy ? 'Checking…' : 'Continue'}</button>
+              <button class="btn btn-ghost" type="button" data-action="go-welcome">Back</button>
+            </div>
+          </form>
+        </section>
+      </div>
+    </main>
+  `;
+  document.getElementById('login-form').addEventListener('submit', onLoginSubmit);
+  bindGlobalActions();
+}
 
+function renderMfaVerify() {
+  app.innerHTML = `
+    ${atmosphere()}
+    ${themeButton()}
+    <main class="auth-screen">
+      <div class="auth-shell">
+        ${brandBlock(`Approve sign-in for <strong>${escapeHtml(state.pendingUsername)}</strong> with your authenticator.`)}
+        <section class="auth-panel rise rise-delay-1 ${state.busy ? 'unlocking' : ''}">
+          <h2>MFA verification</h2>
+          <form id="mfa-login-form" autocomplete="off">
+            <div class="field">
+              <label for="mfa-code">Authenticator or backup code</label>
+              <input class="mono" id="mfa-code" name="code" required placeholder="123456 or ABCD-EFGH" />
+            </div>
+            ${state.authError ? `<p class="error">${escapeHtml(state.authError)}</p>` : ''}
+            <div class="auth-actions">
+              <button class="btn btn-primary" type="submit" ${state.busy ? 'disabled' : ''}>${state.busy ? 'Unlocking…' : 'Unlock vault'}</button>
+              <button class="btn btn-ghost" type="button" data-action="go-login">Back</button>
+            </div>
+          </form>
+        </section>
+      </div>
+    </main>
+  `;
+  document.getElementById('mfa-login-form').addEventListener('submit', onMfaLoginSubmit);
   bindGlobalActions();
 }
 
@@ -270,7 +447,10 @@ function renderApp() {
       <header class="topbar">
         <div class="topbar-brand">
           <div class="glyph">${icons.lock}</div>
-          <strong>KEEN</strong>
+          <div>
+            <strong>KEEN</strong>
+            <div class="topbar-user">${escapeHtml(state.account?.username || '')}</div>
+          </div>
         </div>
         <div class="topbar-actions">
           <button class="btn btn-primary" type="button" data-action="new-entry">${icons.plus}<span>New</span></button>
@@ -299,8 +479,8 @@ function renderApp() {
         <section class="detail" id="detail">
           ${entry ? detailMarkup(entry) : `
             <div class="detail-empty rise">
-              <h2>Your vault is sealed locally</h2>
-              <p>Select an entry or create a new one. Everything is encrypted with your master password on this device.</p>
+              <h2>Signed in locally</h2>
+              <p>Account <strong>${escapeHtml(state.account?.username || '')}</strong> is unlocked with MFA. Add entries — they encrypt to disk automatically.</p>
               <button class="btn btn-primary" type="button" data-action="new-entry">${icons.plus}<span>Add entry</span></button>
             </div>
           `}
@@ -502,22 +682,68 @@ async function onAction(event) {
       applyTheme(state.theme === 'dark' ? 'light' : 'dark');
       render();
       break;
-    case 'toggle-auth-visibility': {
-      const input = document.getElementById('master');
+    case 'go-welcome':
+      state.authError = '';
+      state.screen = 'welcome';
+      render();
+      break;
+    case 'go-register':
+      state.authError = '';
+      state.screen = 'register';
+      render();
+      break;
+    case 'go-login':
+      state.authError = '';
+      state.screen = 'login';
+      render();
+      break;
+    case 'login-as':
+      state.pendingUsername = event.currentTarget.dataset.username || '';
+      state.authError = '';
+      state.screen = 'login';
+      render();
+      break;
+    case 'toggle-field': {
+      const input = document.getElementById(event.currentTarget.dataset.target);
+      if (!input) return;
       const showing = input.type === 'text';
       input.type = showing ? 'password' : 'text';
       event.currentTarget.innerHTML = showing ? icons.eye : icons.eyeOff;
       break;
     }
+    case 'copy-secret': {
+      const secretEl = document.getElementById('mfa-secret');
+      await copyText(secretEl?.dataset.secret || secretEl?.value?.replace(/\s+/g, '') || '', 'MFA key copied');
+      break;
+    }
+    case 'copy-backup-codes':
+      await copyText((state.backupCodes || []).join('\n'), 'Backup codes copied');
+      break;
+    case 'finish-backup':
+      state.backupCodes = null;
+      state.screen = 'app';
+      render();
+      showToast('Account ready');
+      break;
+    case 'cancel-register':
+      try {
+        await desktopCall('cancelRegister');
+      } catch {
+        /* ignore */
+      }
+      state.mfaSetup = null;
+      state.authError = '';
+      state.screen = 'welcome';
+      render();
+      break;
     case 'import-vault':
       document.getElementById('import-file').click();
       break;
-    case 'export-locked':
     case 'export-vault':
-      downloadExport();
+      await downloadExport();
       break;
     case 'lock':
-      lockVault('Vault locked');
+      await lockSession('Signed out');
       break;
     case 'new-entry':
       await createEntry();
@@ -583,58 +809,108 @@ async function onAction(event) {
   }
 }
 
-async function onAuthSubmit(event) {
-  event.preventDefault();
+async function submitRegister(username, password, confirm) {
   state.authError = '';
-  const form = event.currentTarget;
-  const master = form.master.value;
-  const exists = hasVault();
-
-  if (!exists) {
-    const confirm = form.confirm.value;
-    if (master !== confirm) {
-      state.authError = 'Passwords do not match.';
-      render();
-      return;
-    }
-    if (master.length < 8) {
-      state.authError = 'Use at least 8 characters for your master password.';
-      render();
-      return;
-    }
-  }
-
   state.busy = true;
   render();
-
   try {
-    if (!exists) {
-      const salt = randomBytes(16);
-      const key = await deriveKey(master, salt);
-      const vault = emptyVault();
-      const encrypted = await encryptJson(key, vault);
-      saveVaultEnvelope(createVaultEnvelope(salt, encrypted));
-      state.key = key;
-      state.vault = vault;
-    } else {
-      const envelope = loadVaultEnvelope();
-      const key = await deriveKey(master, parseSalt(envelope));
-      const vault = await decryptJson(key, envelope);
-      state.key = key;
-      state.vault = {
-        entries: Array.isArray(vault.entries) ? vault.entries : [],
-        updatedAt: vault.updatedAt || now(),
-      };
-    }
+    const mfaSetup = await desktopCall('beginRegister', { username, password, confirm });
+    state.mfaSetup = mfaSetup;
+    state.pendingUsername = mfaSetup.username;
     state.busy = false;
-    state.authError = '';
+    state.screen = 'mfa-setup';
     render();
-    showToast(exists ? 'Vault unlocked' : 'Vault created');
-  } catch {
+  } catch (error) {
     state.busy = false;
-    state.key = null;
-    state.vault = null;
-    state.authError = 'Could not unlock. Check your master password.';
+    state.authError = error.message;
+    state.screen = 'register';
+    render();
+  }
+}
+
+// Fix register form handler to capture values before re-render
+function bindRegisterForm() {
+  const form = document.getElementById('register-form');
+  if (!form) return;
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const data = new FormData(form);
+    await submitRegister(
+      String(data.get('username') || ''),
+      String(data.get('password') || ''),
+      String(data.get('confirm') || ''),
+    );
+  });
+}
+
+async function onMfaSetupSubmit(event) {
+  event.preventDefault();
+  const code = new FormData(event.currentTarget).get('code');
+  state.authError = '';
+  state.busy = true;
+  const setup = state.mfaSetup;
+  render();
+  try {
+    const result = await desktopCall('confirmRegister', { code: String(code || '') });
+    state.account = result.account;
+    state.vault = result.vault;
+    state.settings = result.account.settings;
+    state.backupCodes = result.backupCodes;
+    state.mfaSetup = null;
+    state.busy = false;
+    state.screen = 'backup-codes';
+    await refreshStatus();
+    render();
+  } catch (error) {
+    state.busy = false;
+    state.mfaSetup = setup;
+    state.authError = error.message;
+    state.screen = 'mfa-setup';
+    render();
+  }
+}
+
+async function onLoginSubmit(event) {
+  event.preventDefault();
+  const data = new FormData(event.currentTarget);
+  const username = String(data.get('username') || '');
+  const password = String(data.get('password') || '');
+  state.authError = '';
+  state.busy = true;
+  state.pendingUsername = username;
+  render();
+  try {
+    await desktopCall('beginLogin', { username, password });
+    state.busy = false;
+    state.screen = 'mfa-verify';
+    render();
+  } catch (error) {
+    state.busy = false;
+    state.authError = error.message;
+    state.screen = 'login';
+    render();
+  }
+}
+
+async function onMfaLoginSubmit(event) {
+  event.preventDefault();
+  const code = String(new FormData(event.currentTarget).get('code') || '');
+  state.authError = '';
+  state.busy = true;
+  render();
+  try {
+    const result = await desktopCall('verifyLoginMfa', { code });
+    state.account = result.account;
+    state.vault = result.vault;
+    state.settings = result.account.settings;
+    state.busy = false;
+    state.screen = 'app';
+    render();
+    showToast(result.usedBackupCode ? 'Unlocked with backup code' : 'Vault unlocked');
+  } catch (error) {
+    state.busy = false;
+    state.authError = error.message;
+    state.screen = 'mfa-verify';
     render();
   }
 }
@@ -665,8 +941,8 @@ function confirmDelete() {
   const backdrop = document.createElement('div');
   backdrop.className = 'modal-backdrop';
   backdrop.innerHTML = `
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="delete-title">
-      <h3 id="delete-title">Delete entry?</h3>
+    <div class="modal" role="dialog" aria-modal="true">
+      <h3>Delete entry?</h3>
       <p>Remove <strong>${escapeHtml(entry.title || 'Untitled')}</strong> permanently from this local vault.</p>
       <div class="modal-actions">
         <button class="btn btn-ghost" type="button" data-action="close-modal">Cancel</button>
@@ -693,9 +969,9 @@ function openSettings() {
   const backdrop = document.createElement('div');
   backdrop.className = 'modal-backdrop';
   backdrop.innerHTML = `
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
-      <h3 id="settings-title">Vault settings</h3>
-      <p>Stored only in this browser. Adjust lock and clipboard hygiene.</p>
+    <div class="modal" role="dialog" aria-modal="true">
+      <h3>Account settings</h3>
+      <p>Signed in as <strong>${escapeHtml(state.account?.username || '')}</strong>. MFA is required for this local account.</p>
       <div class="field">
         <label for="auto-lock">Auto-lock (minutes, 0 = off)</label>
         <input id="auto-lock" type="number" min="0" max="120" value="${state.settings.autoLockMinutes}" />
@@ -705,8 +981,15 @@ function openSettings() {
         <input id="clip-clear" type="number" min="0" max="300" value="${state.settings.clipboardClearSeconds}" />
       </div>
       <div class="field">
+        <label>Backup</label>
+        <div class="field-row">
+          <button class="btn btn-ghost" type="button" id="settings-export">${icons.download}<span>Export</span></button>
+          <button class="btn btn-ghost" type="button" id="settings-import">${icons.upload}<span>Import</span></button>
+        </div>
+      </div>
+      <div class="field">
         <label>Danger zone</label>
-        <button class="btn btn-danger" type="button" id="wipe-vault">Delete local vault</button>
+        <button class="btn btn-danger" type="button" id="wipe-account">Delete this account</button>
       </div>
       <div class="modal-actions">
         <button class="btn btn-ghost" type="button" data-action="close-modal">Close</button>
@@ -719,35 +1002,46 @@ function openSettings() {
   backdrop.addEventListener('click', (e) => {
     if (e.target === backdrop) backdrop.remove();
   });
-  backdrop.querySelector('#save-settings').addEventListener('click', () => {
-    state.settings = {
+  backdrop.querySelector('#settings-export').addEventListener('click', async () => {
+    await downloadExport();
+  });
+  backdrop.querySelector('#settings-import').addEventListener('click', () => {
+    document.getElementById('import-file')?.click();
+  });
+  backdrop.querySelector('#save-settings').addEventListener('click', async () => {
+    const settings = {
       autoLockMinutes: Number(backdrop.querySelector('#auto-lock').value) || 0,
       clipboardClearSeconds: Number(backdrop.querySelector('#clip-clear').value) || 0,
     };
-    saveSettings(state.settings);
+    const account = await desktopCall('updateSettings', settings);
+    state.settings = account.settings;
+    state.account = account;
     resetLockTimer();
     backdrop.remove();
     showToast('Settings saved');
   });
-  backdrop.querySelector('#wipe-vault').addEventListener('click', () => {
-    if (!confirm('Permanently delete the encrypted vault from this browser?')) return;
-    clearVaultEnvelope();
-    state.key = null;
+  backdrop.querySelector('#wipe-account').addEventListener('click', async () => {
+    if (!confirm('Permanently delete this local account and its vault from this device?')) return;
+    await desktopCall('deleteAccount');
+    state.account = null;
     state.vault = null;
     state.selectedId = null;
     backdrop.remove();
+    await refreshStatus();
+    state.screen = 'welcome';
     render();
-    showToast('Local vault deleted');
+    showToast('Account deleted');
   });
 }
 
-function downloadExport() {
+async function downloadExport() {
   try {
-    const blob = exportVaultBlob();
+    const envelope = await desktopCall('exportVault');
+    const blob = new Blob([JSON.stringify(envelope, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `keen-vault-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `keen-${state.account?.username || 'vault'}-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
     showToast('Encrypted vault exported');
@@ -762,21 +1056,49 @@ async function onImportFile(event) {
   if (!file) return;
   try {
     const text = await file.text();
-    importVaultText(text);
-    state.key = null;
-    state.vault = null;
+    const envelope = JSON.parse(text);
+    const result = await desktopCall('importVault', envelope);
+    state.vault = result.vault;
     state.selectedId = null;
-    state.authError = '';
+    document.querySelector('.modal-backdrop')?.remove();
     render();
-    showToast('Vault imported — unlock to continue');
+    showToast('Vault imported');
   } catch (err) {
     showToast(err.message || 'Import failed');
   }
 }
 
 function render() {
-  if (state.key && state.vault) renderApp();
-  else renderAuth();
+  if (!isDesktop()) {
+    renderDesktopRequired();
+    return;
+  }
+  if (state.screen === 'app' && state.vault && state.account) {
+    renderApp();
+    return;
+  }
+  switch (state.screen) {
+    case 'register':
+      renderRegister();
+      bindRegisterForm();
+      break;
+    case 'mfa-setup':
+      renderMfaSetup();
+      break;
+    case 'backup-codes':
+      renderBackupCodes();
+      break;
+    case 'login':
+      renderLogin();
+      break;
+    case 'mfa-verify':
+      renderMfaVerify();
+      break;
+    case 'welcome':
+    default:
+      renderWelcome();
+      break;
+  }
 }
 
 function escapeHtml(value) {
@@ -804,12 +1126,35 @@ function formatDate(value) {
   }
 }
 
+function formatSecret(secret) {
+  return String(secret || '')
+    .replace(/\s+/g, '')
+    .replace(/(.{4})/g, '$1 ')
+    .trim();
+}
+
 function bindActivity() {
   ['pointerdown', 'keydown', 'mousemove', 'scroll', 'touchstart'].forEach((evt) => {
     window.addEventListener(evt, () => resetLockTimer(), { passive: true });
   });
 }
 
-initTheme();
-bindActivity();
-render();
+async function boot() {
+  await initTheme();
+  bindActivity();
+  if (!isDesktop()) {
+    state.screen = 'web';
+    render();
+    return;
+  }
+  try {
+    await refreshStatus();
+    state.screen = 'welcome';
+  } catch (error) {
+    state.authError = error.message;
+    state.screen = 'welcome';
+  }
+  render();
+}
+
+boot();

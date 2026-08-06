@@ -1,49 +1,55 @@
 # KEEN — Local Password Vault
 
-A modern, offline-first password manager that runs entirely in your browser. No server, no account, no extensions.
+Installable desktop password manager with **local accounts**, **TOTP MFA**, and **on-disk encryption**. No cloud. No browser extension. No remote server.
 
 ## Features
 
-- **Local encryption** — AES-256-GCM with PBKDF2-SHA256 (310k iterations)
-- **Master password** unlock — vault ciphertext stays in `localStorage`
-- **Password generator** with length, charset, and ambiguous-character controls
-- **Strength meter** with estimated entropy
-- **Search, favorites, and weak-password filter**
-- **Encrypted import / export** for backups
-- **Auto-lock** and clipboard auto-clear
-- **Dark & light themes** with system preference on first visit
+- Local account creation (username + password, scrypt-hashed)
+- Required authenticator MFA (TOTP) + one-time backup codes
+- AES-256-GCM vault encryption (PBKDF2-SHA256, 310k iterations)
+- Per-account vault files stored under the OS user data directory
+- Password generator, strength meter, search, favorites, weak filter
+- Encrypted import / export
+- Auto-lock + clipboard auto-clear
+- Dark & light themes
 
-## Aesthetic
-
-**KEEN** uses Bricolage Grotesque + Source Sans 3, forest/chartreuse accents, and an atmospheric mesh background — built for a sharp, non-generic security UI.
-
-## Quick start
+## Install & run (development)
 
 ```bash
 npm install
-npm run dev
+npm run app
 ```
 
-Open the local URL Vite prints (default `http://localhost:5173`).
+This starts Vite and opens the Electron shell.
 
-### Production build
+## Build an installer
 
 ```bash
-npm run build
-npm run preview
+npm run dist
 ```
 
-The `dist/` folder is fully static. You can open it from any static host, or serve the files locally. All data remains in the browser that opens the app.
+Artifacts land in `release/` (AppImage/deb on Linux, dmg on macOS, NSIS on Windows).
 
-## Security notes
+## Security model
 
-- Your master password is never stored — only a derived key encrypts the vault in memory while unlocked.
-- Losing the master password means the vault cannot be recovered.
-- Export backups are still encrypted; store them safely.
-- This is a personal local tool, not a multi-device sync product.
+| Piece | Storage |
+| --- | --- |
+| Account password | scrypt hash only |
+| MFA secret | local account file (user data dir, mode 600) |
+| Backup codes | SHA-256 hashes (single use) |
+| Vault secrets | AES-GCM ciphertext on disk |
 
-## Tech
+Losing the account password or MFA (without backup codes) means the vault cannot be recovered.
 
-- Vite (static build)
-- Web Crypto API
-- Vanilla JS (no framework runtime)
+## Aesthetic
+
+Forest/chartreuse palette, Bricolage Grotesque + Source Sans 3, atmospheric mesh background.
+
+## Scripts
+
+| Command | Purpose |
+| --- | --- |
+| `npm run app` | Dev desktop app |
+| `npm run build` | Build renderer |
+| `npm run dist` | Package installers |
+| `npm run dev` | Renderer only (shows desktop launch instructions) |

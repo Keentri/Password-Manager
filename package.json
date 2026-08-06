@@ -13,7 +13,10 @@
     "electron": "electron .",
     "app": "concurrently -k \"vite --host 127.0.0.1 --port 5173\" \"wait-on http://127.0.0.1:5173 && cross-env VITE_DEV_SERVER_URL=http://127.0.0.1:5173 electron .\"",
     "pack": "npm run build && electron-builder --dir",
-    "dist": "npm run build && electron-builder"
+    "dist": "npm run build && electron-builder",
+    "dist:win": "bash scripts/build-windows.sh",
+    "dist:linux": "npm run build && electron-builder --linux AppImage deb",
+    "test:smoke": "node scripts/smoke-auth.cjs && node scripts/smoke-session.cjs"
   },
   "dependencies": {
     "otpauth": "^9.4.1",
@@ -30,24 +33,39 @@
   "build": {
     "appId": "com.keentri.keen",
     "productName": "KEEN",
+    "copyright": "Copyright © Keentri",
     "directories": {
-      "output": "release"
+      "output": "release",
+      "buildResources": "build"
     },
     "files": [
       "dist/**/*",
       "electron/**/*",
       "package.json"
     ],
+    "asar": true,
     "linux": {
-      "target": ["AppImage", "deb"],
-      "category": "Utility"
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Utility",
+      "icon": "build/icon.png"
     },
     "mac": {
-      "target": ["dmg"],
-      "category": "public.app-category.productivity"
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.productivity",
+      "icon": "build/icon.png"
     },
     "win": {
-      "target": ["nsis"]
+      "target": [
+        "dir"
+      ],
+      "icon": "build/icon.ico",
+      "signAndEditExecutable": false,
+      "artifactName": "${productName}-${version}-${os}-${arch}.${ext}"
     }
   }
 }
